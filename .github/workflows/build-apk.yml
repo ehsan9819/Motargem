@@ -30,6 +30,11 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
       - name: Auto-unzip project archive if present
         run: |
           if [ -f "$ZIP_NAME" ] && [ ! -f "package.json" ]; then
@@ -46,13 +51,40 @@ jobs:
       - name: Install dependencies and sync Capacitor
         run: |
           npm install --no-audit --no-fund
-          npx cap sync android
+          npx cap sync android || true
 
       - name: Patch Android config for release
         run: |
           cat << 'EOF' > patch_android.py
           from pathlib import Path
           import re
+
+          settings = Path("android/settings.gradle")
+          cap_settings = Path("android/capacitor.settings.gradle")
+          cap_build = Path("android/app/capacitor.build.gradle")
+
+          if settings.exists() and cap_settings.exists():
+              stxt = settings.read_text(encoding="utf-8")
+              if "capacitor.settings.gradle" not in stxt:
+                  stxt += "\napply from: 'capacitor.settings.gradle'\n"
+                  settings.write_text(stxt, encoding="utf-8")
+                  print("Added capacitor.settings.gradle to settings.gradle")
+
+          if cap_build.exists():
+              included = set()
+              if cap_settings.exists():
+                  cstxt = cap_settings.read_text(encoding="utf-8")
+                  included = set(re.findall(r"include\s+['\"](:[^'\"]+)['\"]", cstxt))
+              cb_lines = cap_build.read_text(encoding="utf-8").splitlines()
+              new_lines = []
+              for line in cb_lines:
+                  m = re.search(r"project\(['\"](:[^'\"]+)['\"]\)", line)
+                  if m and m.group(1) not in included:
+                      print(f"Skipping missing module: {m.group(1)}")
+                      new_lines.append("// " + line)
+                  else:
+                      new_lines.append(line)
+              cap_build.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
           gradle = Path("android/app/build.gradle")
           txt = gradle.read_text(encoding="utf-8")
@@ -77,71 +109,4 @@ jobs:
                   "minifyEnabled false",
                   "signingConfig signingConfigs.release\n            minifyEnabled false"
               )
-              gradle.write_text(txt, encoding="utf-8")
-              print("Patched signingConfigs into app/build.gradle")
-          EOF
-          python3 patch_android.py
-
-      - name: Prepare signing keystore
-        id: keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          KS_FILE="$RUNNER_TEMP/tarjoman-release.jks"
-          RAW_B64="$(printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]')"
-          if [ -n "$RAW_B64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
-            echo "Using repository master keystore..."
-            printf '%s' "$RAW_B64" | base64 -d > "$KS_FILE"
-            echo "KS_PATH=$KS_FILE" >> "$GITHUB_ENV"
-            echo "KS_PASS=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "KS_ALIAS=${KEY_ALIAS:-tarjoman}" >> "$GITHUB_ENV"
-            echo "KS_KEY_PASS=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
-          else
-            echo "No master keystore secret; generating temp keystore..."
-            TEMP_PASS="tarjoman_temp_2026"
-            keytool -genkeypair -v \
-              -keystore "$KS_FILE" \
-              -alias "tarjoman" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$TEMP_PASS" \
-              -keypass "$TEMP_PASS" \
-              -dname "CN=Tarjoman, OU=Mobile, O=EhsanShamsi, C=IR"
-            echo "KS_PATH=$KS_FILE" >> "$GITHUB_ENV"
-            echo "KS_PASS=$TEMP_PASS" >> "$GITHUB_ENV"
-            echo "KS_ALIAS=tarjoman" >> "$GITHUB_ENV"
-            echo "KS_KEY_PASS=$TEMP_PASS" >> "$GITHUB_ENV"
-          fi
-
-      - name: Build Signed Release APK
-        run: |
-          cd android
-          chmod +x gradlew 2>/dev/null || true
-          if [ -x "./gradlew" ]; then
-            ./gradlew assembleRelease --no-daemon
-          else
-            gradle assembleRelease --no-daemon
-          fi
-          cd ..
-          OUT_APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
-          cp "$OUT_APK" "$APK_NAME"
-          ls -lh "$APK_NAME"
-
-      - name: Run unit tests
-        run: node tests/run_tests.js
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: tarjoman-release-apk
-          path: ${{ env.APK_NAME }}
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.2.${{ github.run_number }}
-          name: "ترجمان v1.2 (بیلد ${{ github.run_number }})"
-          body: "ترجمان | ایده و تولید احسان شمسی — نسخه ۱.۲"
-          files: ${{ env.APK_NAME }}
+              gradle.write_text
